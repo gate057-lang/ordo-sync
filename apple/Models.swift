@@ -73,6 +73,10 @@ final class Page {
     var shareURL: String?
 
     var isSharedWithMe: Bool { zoneOwner != "__defaultOwner__" }
+    /// Bereichs-Kennung eines Teams (gespeichert in `spaceRaw`, auch auf Android – nie übersetzen).
+    static let teamSpace = "Team"
+    /// Oberste Seite eines Teams: ein freigegebener Bereich mit mehreren Projekten und Mitgliedern.
+    var isTeam: Bool { spaceRaw == Page.teamSpace && parentID == nil }
     var isShared: Bool { zoneName != "Ordo" }
 
     init(title: String = "", icon: String = "📄", kind: PageKind = .document, parentID: String? = nil, space: Space = .personal) {

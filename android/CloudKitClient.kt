@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit
  * Rücksprung auf cloudkit-icloud.com.e472d4wgb2.ordo://auth?ckWebAuthToken=…
  * [context] liefert nur die Fehlertexte in der Gerätesprache.
  */
-class CloudKitClient(private val context: Context, private val environment: String, private var webAuthToken: String?) {
+class CloudKitClient(private val context: Context, private val environment: String, private var webAuthToken: String?) : SyncBackend {
     class AuthRequired(val redirectUrl: String, message: String) : Exception(message)
     class CloudKitError(msg: String) : Exception(msg)
 
@@ -83,7 +83,7 @@ class CloudKitClient(private val context: Context, private val environment: Stri
     }
 
     /** Eigene Ordo-Bereiche (privat) und Bereiche, zu denen man eingeladen wurde (geteilt). */
-    suspend fun listZones(): List<Zone> {
+    override suspend fun listZones(): List<Zone> {
         val out = mutableListOf<Zone>()
         val priv = call("private/zones/list", null)
         priv["zones"]?.jsonArray.orEmpty().forEach { z ->
@@ -109,9 +109,33 @@ class CloudKitClient(private val context: Context, private val environment: Stri
         if (err != null && err != "ALREADY_SHARED") throw CloudKitError(context.getString(R.string.error_invite_not_accepted, err))
     }
 
+    /** Mitglied eines Teams bzw. geteilten Projekts. */
+    data class Member(val name: String, val owner: Boolean, val accepted: Boolean)
+    data class TeamInfo(val members: List<Member>, val shareUrl: String?)
+
+    /** Liest die Freigabe eines Bereichs: Mitglieder und iCloud-Freigabeadresse. */
+    suspend fun teamInfo(zoneRef: Zone): TeamInfo {
+        val json = call("${zoneRef.db}/records/lookup", buildJsonObject {
+            putJsonArray("records") { addJsonObject { put("recordName", "cloudkit.zoneshare") } }
+            put("zoneID", zoneRef.json())
+        })
+        val r = json["records"]?.jsonArray?.firstOrNull()?.jsonObject ?: return TeamInfo(emptyList(), null)
+        if (r["serverErrorCode"] != null) return TeamInfo(emptyList(), null)
+        val guid = r["shortGUID"]?.jsonPrimitive?.contentOrNull
+        val members = r["participants"]?.jsonArray.orEmpty().map { e ->
+            val p = e.jsonObject
+            val ui = p["userIdentity"]?.jsonObject
+            val nc = ui?.get("nameComponents")?.jsonObject
+            val name = listOfNotNull(nc?.get("givenName")?.jsonPrimitive?.contentOrNull, nc?.get("familyName")?.jsonPrimitive?.contentOrNull)
+                .joinToString(" ").ifBlank { ui?.get("lookupInfo")?.jsonObject?.get("emailAddress")?.jsonPrimitive?.contentOrNull ?: "" }
+            Member(name, p["type"]?.jsonPrimitive?.contentOrNull == "OWNER", p["acceptanceStatus"]?.jsonPrimitive?.contentOrNull == "ACCEPTED")
+        }.sortedBy { if (it.owner) 0 else 1 }
+        return TeamInfo(members, guid?.let { "https://www.icloud.com/share/$it" })
+    }
+
     data class Changes(val pages: List<Page>, val deleted: List<String>, val syncToken: String?, val moreComing: Boolean)
 
-    suspend fun fetchChanges(zoneRef: Zone, syncToken: String?): Changes {
+    override suspend fun fetchChanges(zoneRef: Zone, syncToken: String?): Changes {
         val json = call("${zoneRef.db}/changes/zone", buildJsonObject {
             putJsonArray("zones") {
                 addJsonObject {
@@ -138,7 +162,7 @@ class CloudKitClient(private val context: Context, private val environment: Stri
         return Changes(pages, deleted, z["syncToken"]?.jsonPrimitive?.contentOrNull, z["moreComing"]?.jsonPrimitive?.booleanOrNull == true)
     }
 
-    suspend fun upload(zoneRef: Zone, pages: List<Page>, deletions: List<String>) {
+    override suspend fun upload(zoneRef: Zone, pages: List<Page>, deletions: List<String>) {
         if (pages.isEmpty() && deletions.isEmpty()) return
         val ops = buildJsonArray {
             pages.forEach { p ->

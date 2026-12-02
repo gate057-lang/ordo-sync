@@ -162,6 +162,22 @@ final class CloudSync: CKSyncEngineDelegate, @unchecked Sendable {
         _ = try await db.modifyRecordZones(saving: [CKRecordZone(zoneID: zoneID)], deleting: [])
 
         // Projekt und alle Unterseiten in den neuen Bereich umziehen.
+        moveSubtree(root, toZone: zoneName)
+        try await privateEngine?.sendChanges()
+
+        let share = CKShare(recordZoneID: zoneID)
+        share[CKShare.SystemFieldKey.title] = root.displayTitle as CKRecordValue
+        share.publicPermission = .readWrite
+        let result = try await db.modifyRecords(saving: [share], deleting: [])
+        guard let saved = try result.saveResults[share.recordID]?.get() as? CKShare, let url = saved.url else { throw ShareError.noURL }
+        root.shareURL = url.absoluteString
+        try? container.mainContext.save()
+        return InviteLink.make(shareURL: url, name: root.displayTitle)
+    }
+
+    /// Zieht eine Seite samt Unterseiten in einen anderen eigenen Bereich um (alte Datensätze löschen, neue anlegen).
+    @MainActor
+    private func moveSubtree(_ root: Page, toZone zoneName: String) {
         var moved: [Page] = []
         func collect(_ p: Page) {
             moved.append(p)
@@ -177,16 +193,64 @@ final class CloudSync: CKSyncEngineDelegate, @unchecked Sendable {
             privateEngine?.state.add(pendingRecordZoneChanges: [.saveRecord(recordID(p))])
         }
         try? container.mainContext.save()
-        try await privateEngine?.sendChanges()
+    }
 
-        let share = CKShare(recordZoneID: zoneID)
-        share[CKShare.SystemFieldKey.title] = root.displayTitle as CKRecordValue
-        share.publicPermission = .readWrite
-        let result = try await db.modifyRecords(saving: [share], deleting: [])
-        guard let saved = try result.saveResults[share.recordID]?.get() as? CKShare, let url = saved.url else { throw ShareError.noURL }
-        root.shareURL = url.absoluteString
-        try? container.mainContext.save()
-        return InviteLink.make(shareURL: url, name: root.displayTitle)
+    // MARK: - Teams
+
+    /// Ein Mitglied eines Teams (Teilnehmer der iCloud-Freigabe).
+    struct TeamMember: Identifiable, Hashable {
+        let id: String
+        let name: String
+        let isOwner: Bool
+        let isMe: Bool
+        let accepted: Bool
+    }
+
+    /// Verschiebt ein eigenes, nicht geteiltes Projekt in ein eigenes Team. Alle Mitglieder sehen es danach.
+    @MainActor
+    func moveIntoTeam(_ page: Page, team: Page) async throws {
+        guard team.isTeam, !team.isSharedWithMe, !page.isSharedWithMe, page.uid != team.uid else { throw ShareError.notOwner }
+        page.parentID = team.uid
+        page.spaceRaw = Space.personal.rawValue
+        if team.isShared {
+            moveSubtree(page, toZone: team.zoneName)
+            try await privateEngine?.sendChanges()
+        } else {
+            try? container.mainContext.save()
+        }
+    }
+
+    /// Liest die Freigabe eines Teams aus iCloud.
+    @MainActor
+    private func teamShare(_ team: Page) async throws -> CKShare? {
+        guard team.isShared else { return nil }
+        let db = team.isSharedWithMe ? ckContainer.sharedCloudDatabase : ckContainer.privateCloudDatabase
+        let id = CKRecord.ID(recordName: CKRecordNameZoneWideShare, zoneID: Self.zoneID(team.zoneName, team.zoneOwner))
+        do { return try await db.record(for: id) as? CKShare } catch let e as CKError where e.code == .unknownItem { return nil }
+    }
+
+    /// Mitglieder eines Teams, Besitzer zuerst.
+    @MainActor
+    func members(of team: Page) async throws -> [TeamMember] {
+        guard let share = try await teamShare(team) else { return [] }
+        let me = share.currentUserParticipant
+        let list = share.participants.map { p -> TeamMember in
+            let id = p.userIdentity.userRecordID?.recordName ?? p.userIdentity.lookupInfo?.emailAddress ?? UUID().uuidString
+            var name = p.userIdentity.nameComponents.map { PersonNameComponentsFormatter.localizedString(from: $0, style: .default) } ?? ""
+            if name.isEmpty { name = p.userIdentity.lookupInfo?.emailAddress ?? p.userIdentity.lookupInfo?.phoneNumber ?? "" }
+            if name.isEmpty { name = String(localized: "Unbekannt", comment: "Team-Mitglied ohne bekannten Namen") }
+            return TeamMember(id: id, name: name, isOwner: p.role == .owner, isMe: p == me, accepted: p.acceptanceStatus == .accepted)
+        }
+        return list.sorted { ($0.isOwner ? 0 : 1, $0.name) < ($1.isOwner ? 0 : 1, $1.name) }
+    }
+
+    /// Entfernt ein Mitglied aus einem eigenen Team.
+    @MainActor
+    func remove(_ member: TeamMember, from team: Page) async throws {
+        guard !team.isSharedWithMe, let share = try await teamShare(team) else { throw ShareError.notOwner }
+        guard let p = share.participants.first(where: { $0.userIdentity.userRecordID?.recordName == member.id || $0.userIdentity.lookupInfo?.emailAddress == member.id }), p.role != .owner else { return }
+        share.removeParticipant(p)
+        _ = try await ckContainer.privateCloudDatabase.modifyRecords(saving: [share], deleting: [])
     }
 
     /// Beendet die Freigabe: Eingeladene verlieren den Zugriff, das Projekt bleibt beim Besitzer.

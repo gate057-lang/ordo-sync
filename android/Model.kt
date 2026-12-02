@@ -166,6 +166,8 @@ data class DatabaseTemplate(val name: String, val status: String, val open: Stri
 object Spaces {
     const val PERSONAL = "Persönlich"
     const val PROJECTS = "Projekte"
+    /** Oberste Seite eines Teams (gemeinsamer Bereich mehrerer Projekte, angelegt auf iPhone, iPad oder Mac). */
+    const val TEAM = "Team"
     val all = listOf(PERSONAL, PROJECTS)
 }
 
@@ -194,6 +196,7 @@ data class Page(
 ) {
     val isShared get() = zoneName != "Ordo"
     val isSharedWithMe get() = zoneOwner.isNotEmpty()
+    val isTeam get() = space == Spaces.TEAM && parentID == null
     val zoneKey get() = "$zoneOwner/$zoneName"
 
     val isDatabase get() = kind == "database"
@@ -259,6 +262,11 @@ object InviteLink {
         for (p in listOf("https://ordo.moducura.de/i/", "ordo://invite/", "ordo-invite:")) s = s.removePrefix(p)
         val decoded = runCatching { String(android.util.Base64.decode(s, android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP)) }.getOrNull()
         return decoded?.takeIf { it.startsWith("https://") }
+    }
+    /** Einladungslink im Format der Apple-Apps: https://ordo.moducura.de/i/<Base64url der iCloud-Adresse>#<Name>. */
+    fun make(shareUrl: String, name: String): String {
+        val code = android.util.Base64.encodeToString(shareUrl.toByteArray(), android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP)
+        return "https://ordo.moducura.de/i/$code#" + android.net.Uri.encode(name)
     }
     fun shortGuid(shareUrl: String) = shareUrl.substringAfter("/share/").substringBefore("#").substringBefore("?")
 }

@@ -3,6 +3,10 @@ package com.e472d4wgb2.ordo.data
 import android.content.Context
 import com.e472d4wgb2.ordo.R
 import com.e472d4wgb2.ordo.sync.CloudKitClient
+import com.e472d4wgb2.ordo.sync.DriveClient
+import com.e472d4wgb2.ordo.sync.GoogleAuth
+import com.e472d4wgb2.ordo.sync.Storage
+import com.e472d4wgb2.ordo.sync.SyncBackend
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -77,7 +81,49 @@ class Repository private constructor(private val context: Context) {
         get() = prefs.getString("ckWebAuthToken_$environment", null)
         set(v) { prefs.edit().putString("ckWebAuthToken_$environment", v).apply() }
 
-    val isSignedIn get() = webAuthToken != null
+    /** Gewählter Speicherort (siehe [Storage]); Standard iCloud. */
+    val storage: String get() = prefs.getString("storage", Storage.ICLOUD) ?: Storage.ICLOUD
+    val google = GoogleAuth(context)
+    private val drive = DriveClient(context, google)
+
+    val isSignedIn get() = if (storage == Storage.GDRIVE) google.isSignedIn else webAuthToken != null
+
+    /**
+     * Speicherort wechseln (Umzug): Eigene Inhalte bleiben auf dem Gerät und werden beim nächsten Abgleich vollständig
+     * in den neuen Speicher hochgeladen; eigene geteilte Projekte kommen in den eigenen Bereich, fremde Projekte werden
+     * lokal entfernt (sie gehören zum alten Speicher). Sync-Marken beginnen neu.
+     */
+    private fun switchStorage(to: String) {
+        if (to == storage) return
+        prefs.edit().putString("storage", to).apply()
+        val s = _store.value
+        val eigene = s.pages.filterNot { it.isSharedWithMe }.map { if (it.zoneName != "Ordo") it.copy(zoneName = "Ordo") else it }
+        _store.value = s.copy(pages = eigene, dirty = eigene.map { it.uid }.toSet(), deleted = emptySet(),
+            syncToken = null, zoneTokens = emptyMap(), lastSync = null)
+        persist()
+    }
+
+    /** Google-Anmeldung im Browser starten. */
+    fun googleSignInUrl(): String = google.authorizationUrl()
+
+    /** Rücksprung von Google: anmelden und auf Google Drive umziehen. */
+    suspend fun completeGoogleSignIn(uri: android.net.Uri): Boolean = try {
+        google.complete(uri)
+        drive.reset()
+        switchStorage(Storage.GDRIVE)
+        lastError.value = null
+        _state.value = SyncState.Idle
+        sync()
+    } catch (e: Exception) {
+        lastError.value = e.message ?: e.javaClass.simpleName
+        false
+    }
+
+    /** Zurück zu iCloud (Anmeldung mit Apple-ID folgt im Anmeldebildschirm). */
+    fun useICloud() {
+        switchStorage(Storage.ICLOUD)
+        _state.value = if (webAuthToken != null) SyncState.Idle else SyncState.NeedsSignIn
+    }
 
     private fun load(): Store = runCatching { OrdoJson.decodeFromString(Store.serializer(), file.readText()) }.getOrDefault(Store())
 
@@ -145,6 +191,7 @@ class Repository private constructor(private val context: Context) {
     }
 
     fun signOut() {
+        if (storage == Storage.GDRIVE) { google.signOut(); drive.reset(); _store.value = _store.value.copy(zoneTokens = emptyMap()) }
         webAuthToken = null
         _store.value = _store.value.copy(syncToken = null)
         persist()
@@ -153,11 +200,17 @@ class Repository private constructor(private val context: Context) {
 
     /** Lädt fremde Änderungen aller Bereiche, löst Konflikte nach updatedAt und lädt eigene Änderungen hoch. */
     suspend fun sync(): Boolean = mutex.withLock {
-        val c = client()
-        if (!c.hasApiToken) { lastError.value = context.getString(R.string.error_no_api_token, environment); _state.value = SyncState.Error; return false }
+        val c: SyncBackend = if (storage == Storage.GDRIVE) {
+            if (!google.isSignedIn) { _state.value = SyncState.NeedsSignIn; return false }
+            drive
+        } else {
+            val ck = client()
+            if (!ck.hasApiToken) { lastError.value = context.getString(R.string.error_no_api_token, environment); _state.value = SyncState.Error; return false }
+            ck
+        }
         _state.value = SyncState.Syncing
         try {
-            if (webAuthToken == null) c.currentUser()
+            if (c is CloudKitClient && webAuthToken == null) c.currentUser()
             val zones = c.listZones()
             val known = zones.map { it.key }.toSet()
             // Bereiche, aus denen man entfernt wurde oder die beendet wurden: lokale Kopien entfernen.
@@ -216,6 +269,8 @@ class Repository private constructor(private val context: Context) {
             lastError.value = null
             _state.value = SyncState.Idle
             return true
+        } catch (e: GoogleAuth.AuthRequired) {
+            _state.value = SyncState.NeedsSignIn
         } catch (e: CloudKitClient.AuthRequired) {
             webAuthToken = null
             signInUrl = e.redirectUrl
@@ -233,6 +288,11 @@ class Repository private constructor(private val context: Context) {
     }
 
     /** Nimmt eine Einladung (Link oder Code) an und lädt das geteilte Projekt. */
+    /** Mitglieder und Einladungsadresse eines Teams (bzw. geteilten Projekts). */
+    suspend fun teamInfo(p: Page): Result<CloudKitClient.TeamInfo> = runCatching {
+        client().teamInfo(CloudKitClient.Zone(p.zoneName, p.zoneOwner))
+    }
+
     suspend fun acceptInvite(input: String): Result<String> = runCatching {
         val url = InviteLink.shareUrl(input) ?: error(context.getString(R.string.error_invalid_invite))
         client().acceptShare(InviteLink.shortGuid(url))
