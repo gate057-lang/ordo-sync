@@ -1,0 +1,37 @@
+# Ordo – sync and data layer
+
+This repository publishes **every part of [Ordo](https://github.com/gate057-lang/ordo-releases) that moves your data over the network**, so the privacy claim can be checked instead of trusted:
+
+> No Ordo account. No Ordo server. Your notes and projects are stored on your devices and synced only through **your own private iCloud database** (Apple CloudKit).
+
+The rest of the app (screens, editor, widgets) is developed in a private repository. It never talks to the network itself – it reads and writes the local store that the code below syncs.
+
+## What is here
+
+| File | Platform | What it does | Network destination |
+|---|---|---|---|
+| [`apple/CloudSync.swift`](apple/CloudSync.swift) | iPhone, iPad, Mac | Syncs pages with Apple's `CKSyncEngine` (private database for your own pages, shared database for projects you were invited to); conflict handling, sharing | Apple iCloud (CloudKit), via the system frameworks |
+| [`apple/Models.swift`](apple/Models.swift) | iPhone, iPad, Mac | The data model that is synced (`Page`, blocks, databases) and how the iCloud environment is chosen | – |
+| [`apple/Updater.swift`](apple/Updater.swift) | developer builds only | Update check for builds installed from Xcode. The whole file is inside `#if DEBUG`, so it is **not part of TestFlight or App Store builds** | `api.github.com` (developer builds only) |
+| [`android/CloudKitClient.kt`](android/CloudKitClient.kt) | Android | CloudKit Web Services client: Apple ID sign-in, list zones, fetch and upload changes, accept invitations | `api.apple-cloudkit.com` |
+| [`android/Repository.kt`](android/Repository.kt) | Android | Local store and sync logic (conflicts by modification time, inbox merge) | – (uses the client above) |
+| [`android/Model.kt`](android/Model.kt) | Android | The same data format as the Apple apps | – |
+| [`android/AppUpdater.kt`](android/AppUpdater.kt) | Android (APK from GitHub) | Checks the public release page for a new version and downloads the APK. Disabled in the Google Play build | `api.github.com`, GitHub release downloads |
+| [`docs/SYNC.de.md`](docs/SYNC.de.md) | all | The record format in CloudKit (in German) | – |
+
+The Apple Watch app and widgets get their data from the iPhone app (WatchConnectivity and a shared app group on the device) – no network.
+
+## How to verify
+
+- **Read the code:** the only network destinations are Apple CloudKit and, for update checks, GitHub. There is no analytics or crash-reporting SDK and no Ordo backend.
+- **Watch the traffic:** run Ordo for Android with a proxy such as mitmproxy or HTTP Toolkit, or use the *App Privacy Report* on iPhone (Settings → Privacy & Security). You should see only Apple (and GitHub for updates on Android).
+- **App Store label:** *Data Not Collected*.
+- **API tokens:** the CloudKit API token used by Android is injected at build time (`BuildConfig.CK_TOKEN_*`) and is not in this repository. It only identifies the app to Apple; your content is protected by your Apple ID sign-in (`ckWebAuthToken`).
+
+## Is this the code in the release builds?
+
+Every file here is copied unchanged from the private Ordo repository by a script; each commit names the source revision. Comments in the code are in German.
+
+## License
+
+Published for review and audit. © 2026 ModuCura · Markus Meyer. All rights reserved – you may read, run and analyse this code to verify Ordo's privacy behaviour, but not redistribute or reuse it in other products. Questions: [ordo.moducura.de/en/support.html](https://ordo.moducura.de/en/support.html)
