@@ -2,7 +2,7 @@
 
 This repository publishes **every part of [Ordo](https://github.com/gate057-lang/ordo-releases) that moves your data over the network**, so the privacy claim can be checked instead of trusted:
 
-> No Ordo account. No Ordo server. Your notes and projects are stored on your devices and synced only through **your own private iCloud database** (Apple CloudKit).
+> No Ordo account. No Ordo server. Your notes and projects are stored on your devices and synced only through **your own storage**: your private iCloud database (Apple CloudKit) or – in testing – a folder “Ordo” in your own Google Drive.
 
 The rest of the app (screens, editor, widgets) is developed in a private repository. It never talks to the network itself – it reads and writes the local store that the code below syncs.
 
@@ -18,6 +18,11 @@ The rest of the app (screens, editor, widgets) is developed in a private reposit
 | [`android/Model.kt`](android/Model.kt) | Android | The same data format as the Apple apps | – |
 | [`android/AppUpdater.kt`](android/AppUpdater.kt) | Android (APK from GitHub) | Checks the public release page for a new version and downloads the APK. Disabled in the Google Play build | `api.github.com`, GitHub release downloads |
 | [`docs/SYNC.de.md`](docs/SYNC.de.md) | all | The record format in CloudKit (in German) | – |
+| [`apple/DriveSync.swift`](apple/DriveSync.swift) | iPhone, iPad, Mac | *In testing:* storage option Google Drive – Google sign-in (OAuth with PKCE, no client secret, tokens only in the device keychain) and sync of one JSON file per page in the folder “Ordo” | `accounts.google.com`, `oauth2.googleapis.com`, `www.googleapis.com` |
+| [`android/GoogleAuth.kt`](android/GoogleAuth.kt) | Android | *In testing:* Google sign-in (OAuth with PKCE), tokens encrypted with the Android Keystore | `accounts.google.com`, `oauth2.googleapis.com` |
+| [`android/DriveClient.kt`](android/DriveClient.kt) | Android | *In testing:* Google Drive sync (folder “Ordo”, scope `drive.file` – Ordo can only see files it created) | `www.googleapis.com` |
+| [`android/SyncBackend.kt`](android/SyncBackend.kt) | Android | Common interface for all storage options | – |
+| [`docs/MULTICLOUD.de.md`](docs/MULTICLOUD.de.md) | all | Plan and file format for storage options besides iCloud (in German) | – |
 
 The Apple Watch app and widgets get their data from the iPhone app (WatchConnectivity and a shared app group on the device) – no network.
 
