@@ -5,6 +5,11 @@ import com.e472d4wgb2.ordo.R
 import com.e472d4wgb2.ordo.sync.CloudKitClient
 import com.e472d4wgb2.ordo.sync.DriveClient
 import com.e472d4wgb2.ordo.sync.GoogleAuth
+import com.e472d4wgb2.ordo.sync.RelayClient
+import com.e472d4wgb2.ordo.sync.RelayCrypto
+import com.e472d4wgb2.ordo.sync.RelayLink
+import com.e472d4wgb2.ordo.sync.RelayMember
+import com.e472d4wgb2.ordo.sync.RelayTeam
 import com.e472d4wgb2.ordo.sync.Storage
 import com.e472d4wgb2.ordo.sync.SyncBackend
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +32,10 @@ class Repository private constructor(private val context: Context) {
         /** Sync-Marken je Bereich („owner/zone“). */
         val zoneTokens: Map<String, String> = emptyMap(),
         val lastSync: Long? = null,
+        /** Team-Seiten (Vermittler), die noch an den Vermittler gehen: Seiten-uid. */
+        val relayDirty: Set<String> = emptySet(),
+        /** Gelöschte Team-Seiten: „teamId|uid“. */
+        val relayDeleted: Set<String> = emptySet(),
     )
 
     enum class SyncState { Idle, Syncing, NeedsSignIn, Error }
@@ -142,7 +151,8 @@ class Repository private constructor(private val context: Context) {
     fun save(page: Page) {
         val s = _store.value
         val list = if (s.pages.any { it.uid == page.uid }) s.pages.map { if (it.uid == page.uid) page else it } else s.pages + page
-        _store.value = s.copy(pages = list, dirty = s.dirty + page.uid)
+        val inTeam = relayTeamOf(page.uid, list) != null
+        _store.value = s.copy(pages = list, dirty = s.dirty + page.uid, relayDirty = if (inTeam) s.relayDirty + page.uid else s.relayDirty)
         persist()
     }
 
@@ -152,7 +162,9 @@ class Repository private constructor(private val context: Context) {
         collect(uid)
         val s = _store.value
         val keys = s.pages.filter { it.uid in ids }.map { "${it.zoneKey}|${it.uid}" }
-        _store.value = s.copy(pages = s.pages.filterNot { it.uid in ids }, dirty = s.dirty - ids, deleted = s.deleted + keys)
+        val relayKeys = ids.mapNotNull { id -> relayTeamOf(id, s.pages)?.let { "${it.teamId}|$id" } }
+        _store.value = s.copy(pages = s.pages.filterNot { it.uid in ids }, dirty = s.dirty - ids, deleted = s.deleted + keys,
+            relayDirty = s.relayDirty - ids, relayDeleted = s.relayDeleted + relayKeys)
         persist()
     }
 
@@ -200,6 +212,7 @@ class Repository private constructor(private val context: Context) {
 
     /** Lädt fremde Änderungen aller Bereiche, löst Konflikte nach updatedAt und lädt eigene Änderungen hoch. */
     suspend fun sync(): Boolean = mutex.withLock {
+        runCatching { relaySync() }.onFailure { lastRelayError.value = it.message }
         val c: SyncBackend = if (storage == Storage.GDRIVE) {
             if (!google.isSignedIn) { _state.value = SyncState.NeedsSignIn; return false }
             drive
@@ -294,6 +307,7 @@ class Repository private constructor(private val context: Context) {
     }
 
     suspend fun acceptInvite(input: String): Result<String> = runCatching {
+        if (RelayLink.isTeamLink(input)) return@runCatching joinRelayTeam(input).also { sync() }
         val url = InviteLink.shareUrl(input) ?: error(context.getString(R.string.error_invalid_invite))
         client().acceptShare(InviteLink.shortGuid(url))
         sync()
@@ -314,6 +328,179 @@ class Repository private constructor(private val context: Context) {
             lastError.value = e.message
             null
         }
+    }
+
+    // ---- Teams über den Vermittler (docs/TEAM-RELAY.md) ----
+
+    private val relay = RelayClient()
+    val lastRelayError = MutableStateFlow<String?>(null)
+    private val relayTeamSer = kotlinx.serialization.builtins.ListSerializer(RelayTeam.serializer())
+    private val memberSer = kotlinx.serialization.builtins.ListSerializer(RelayMember.serializer())
+
+    /** Teams dieses Geräts (Schlüssel nur lokal). */
+    var relayTeams: List<RelayTeam>
+        get() = runCatching { OrdoJson.decodeFromString(relayTeamSer, prefs.getString("relayTeams", "[]") ?: "[]") }.getOrDefault(emptyList())
+        private set(v) { prefs.edit().putString("relayTeams", OrdoJson.encodeToString(relayTeamSer, v)).apply(); _relayVersion.value++ }
+    private val _relayVersion = MutableStateFlow(0)
+    /** Ändert sich, wenn Teams oder Mitglieder sich ändern (für die Oberfläche). */
+    val relayVersion: StateFlow<Int> = _relayVersion.asStateFlow()
+
+    private fun updateTeam(t: RelayTeam) { relayTeams = relayTeams.map { if (it.teamId == t.teamId) t else it } }
+
+    /** Gehört die Seite (oder einer ihrer Vorfahren) zu einem Vermittler-Team? */
+    fun relayTeamOf(uid: String, list: List<Page> = pages): RelayTeam? {
+        val teams = relayTeams.associateBy { it.rootUid }
+        var cur: String? = uid
+        var guard = 0
+        while (cur != null && guard++ < 50) {
+            teams[cur]?.let { return it }
+            cur = list.firstOrNull { it.uid == cur }?.parentID
+        }
+        return null
+    }
+
+    fun relayTeamForRoot(rootUid: String) = relayTeams.firstOrNull { it.rootUid == rootUid }
+
+    fun relayMembers(teamId: String): List<RelayMember> =
+        runCatching { OrdoJson.decodeFromString(memberSer, prefs.getString("relayMembers_$teamId", "[]") ?: "[]") }.getOrDefault(emptyList())
+            .sortedWith(compareBy({ it.role != "owner" }, { it.name.lowercase() }))
+
+    private fun setMembers(teamId: String, list: List<RelayMember>) {
+        prefs.edit().putString("relayMembers_$teamId", OrdoJson.encodeToString(memberSer, list)).apply(); _relayVersion.value++
+    }
+
+    private fun myName() = prefs.getString("displayName", null)?.takeIf { it.isNotBlank() } ?: android.os.Build.MODEL
+    private fun myPlatform() = if (System.getProperty("os.name").orEmpty().lowercase().contains("win")) "windows" else "android"
+
+    private suspend fun putMember(t: RelayTeam) {
+        val m = RelayMember(t.memberId, myName(), myPlatform(), storage, System.currentTimeMillis(), if (t.owner) "owner" else "member")
+        relay.put(t.teamId, RelayCrypto.auth(t.key, t.teamId), "m:${t.memberId}", RelayCrypto.encrypt(t.key, OrdoJson.encodeToString(RelayMember.serializer(), m)))
+    }
+
+    private suspend fun putPage(t: RelayTeam, p: Page) {
+        val plain = OrdoJson.encodeToString(Page.serializer(), p.copy(zoneName = "Ordo", zoneOwner = ""))
+        relay.put(t.teamId, RelayCrypto.auth(t.key, t.teamId), "p:${p.uid}", RelayCrypto.encrypt(t.key, plain))
+    }
+
+    /** Neues Team: oberste Seite anlegen, beim Vermittler anmelden, sich selbst als Besitzer eintragen. */
+    suspend fun createRelayTeam(name: String): RelayTeam = mutex.withLock {
+        val root = Page(title = name, icon = "👥", space = Spaces.TEAM).withBlocks(listOf(Block()))
+        val t = RelayTeam(RelayCrypto.randomId(16), RelayCrypto.newKey(), name, root.uid, owner = true)
+        relay.createTeam(t.teamId, RelayCrypto.auth(t.key, t.teamId))
+        relayTeams = relayTeams + t
+        val s = _store.value
+        _store.value = s.copy(pages = s.pages + root, dirty = s.dirty + root.uid)
+        persist()
+        putMember(t)
+        putPage(t, root)
+        t
+    }
+
+    /** Einladung zu einem Vermittler-Team annehmen: Seiten holen, sich als Mitglied eintragen. Liefert die Team-Seite. */
+    suspend fun joinRelayTeam(link: String): String = mutex.withLock {
+        val (teamId, key, name) = RelayLink.parse(link) ?: error(context.getString(R.string.error_invalid_invite))
+        relayTeams.firstOrNull { it.teamId == teamId }?.let { return@withLock it.rootUid }
+        var t = RelayTeam(teamId, key, name, rootUid = "")
+        relayTeams = relayTeams + t
+        pullRelay(t)
+        t = relayTeams.first { it.teamId == teamId }
+        putMember(t)
+        t.rootUid
+    }
+
+    /** Vermittler abgleichen: fremde Änderungen holen, eigene Team-Seiten senden. */
+    private suspend fun relaySync() {
+        for (t0 in relayTeams) {
+            pullRelay(t0)
+            val t = relayTeams.firstOrNull { it.teamId == t0.teamId } ?: continue
+            val auth = RelayCrypto.auth(t.key, t.teamId)
+            val s = _store.value
+            val mine = s.pages.filter { it.uid in s.relayDirty && relayTeamOf(it.uid, s.pages)?.teamId == t.teamId }
+            for (p in mine) putPage(t, p)
+            val dels = s.relayDeleted.filter { it.startsWith("${t.teamId}|") }
+            for (d in dels) runCatching { relay.delete(t.teamId, auth, "p:" + d.substringAfter('|')) }
+            _store.value = _store.value.copy(relayDirty = _store.value.relayDirty - mine.map { it.uid }.toSet(), relayDeleted = _store.value.relayDeleted - dels.toSet())
+            persist()
+        }
+        lastRelayError.value = null
+    }
+
+    private suspend fun pullRelay(t0: RelayTeam) {
+        var t = t0
+        val auth = RelayCrypto.auth(t.key, t.teamId)
+        var since = t.since
+        val members = relayMembers(t.teamId).associateBy { it.id }.toMutableMap()
+        while (true) {
+            val (changes, latest) = relay.changes(t.teamId, auth, since)
+            if (changes.isEmpty()) break
+            val s = _store.value
+            val map = s.pages.associateBy { it.uid }.toMutableMap()
+            var dirty = s.dirty
+            var relayDirty = s.relayDirty
+            for (c in changes) {
+                if (c.recordId.startsWith("m:")) {
+                    val id = c.recordId.removePrefix("m:")
+                    if (c.deleted) members.remove(id)
+                    else c.data?.let { RelayCrypto.decrypt(t.key, it) }?.let { runCatching { OrdoJson.decodeFromString(RelayMember.serializer(), it) }.getOrNull() }?.let { members[id] = it }
+                    continue
+                }
+                val uid = c.recordId.removePrefix("p:")
+                if (c.deleted) {
+                    if (uid !in relayDirty) { map.remove(uid); dirty = dirty - uid }
+                    continue
+                }
+                val remote = c.data?.let { RelayCrypto.decrypt(t.key, it) }
+                    ?.let { runCatching { OrdoJson.decodeFromString(Page.serializer(), it) }.getOrNull() }
+                    ?.copy(zoneName = "Ordo", zoneOwner = "") ?: continue
+                val local = map[uid]
+                if (local == null || remote.updatedAt >= local.updatedAt) {
+                    map[uid] = remote
+                    dirty = dirty + uid          // in den eigenen Speicher übernehmen
+                    relayDirty = relayDirty - uid
+                }
+                if (remote.parentID == null && remote.space == Spaces.TEAM && t.rootUid.isEmpty()) t = t.copy(rootUid = remote.uid)
+            }
+            _store.value = s.copy(pages = map.values.toList(), dirty = dirty, relayDirty = relayDirty)
+            persist()
+            since = latest
+            if (changes.size < 500) break
+        }
+        setMembers(t.teamId, members.values.toList())
+        if (since != t.since || t != t0) updateTeam(t.copy(since = since))
+    }
+
+    /** Mitglied entfernen: neuer Schlüssel, alles neu verschlüsselt; der neue Link muss an die übrigen Mitglieder. */
+    suspend fun removeRelayMember(teamId: String, memberId: String): RelayTeam = mutex.withLock {
+        val t = relayTeams.first { it.teamId == teamId }
+        val oldAuth = RelayCrypto.auth(t.key, t.teamId)
+        relay.delete(t.teamId, oldAuth, "m:$memberId")
+        val nt = t.copy(key = RelayCrypto.newKey())
+        relay.rotate(t.teamId, oldAuth, RelayCrypto.auth(nt.key, nt.teamId))
+        relayTeams = relayTeams.map { if (it.teamId == teamId) nt else it }
+        val teamPages = pages.filter { relayTeamOf(it.uid)?.teamId == teamId }
+        for (p in teamPages) putPage(nt, p)
+        val others = relayMembers(teamId).filter { it.id != memberId }
+        for (m in others) relay.put(nt.teamId, RelayCrypto.auth(nt.key, nt.teamId), "m:${m.id}", RelayCrypto.encrypt(nt.key, OrdoJson.encodeToString(RelayMember.serializer(), m)))
+        setMembers(teamId, others)
+        nt
+    }
+
+    /** Team auflösen (Besitzer): Daten beim Vermittler löschen; die Seiten bleiben bei dir. */
+    suspend fun dissolveRelayTeam(teamId: String) = mutex.withLock {
+        val t = relayTeams.first { it.teamId == teamId }
+        runCatching { relay.dissolve(t.teamId, RelayCrypto.auth(t.key, t.teamId)) }
+        relayTeams = relayTeams.filterNot { it.teamId == teamId }
+    }
+
+    /** Team verlassen (Mitglied): Eintrag entfernen, Team-Seiten von diesem Gerät und aus dem eigenen Speicher löschen. */
+    suspend fun leaveRelayTeam(teamId: String) {
+        val t = mutex.withLock {
+            val t = relayTeams.first { it.teamId == teamId }
+            runCatching { relay.delete(t.teamId, RelayCrypto.auth(t.key, t.teamId), "m:${t.memberId}") }
+            relayTeams = relayTeams.filterNot { it.teamId == teamId }
+            t
+        }
+        if (t.rootUid.isNotEmpty()) deleteForever(t.rootUid)
     }
 
     companion object {

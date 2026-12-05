@@ -1,0 +1,19 @@
+{
+  "name": "ordo-relay",
+  "version": "1.0.0",
+  "description": "Ordo team relay: speichert nur Ende-zu-Ende-verschlüsselte Team-Datensätze (siehe docs/TEAM-RELAY.md)",
+  "private": true,
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "^11.7.0"
+  },
+  "license": "UNLICENSED"
+}

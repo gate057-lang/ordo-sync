@@ -96,7 +96,7 @@ Wo vorhanden, Änderungslisten der Anbieter nutzen (Drive `changes`, OneDrive `d
 
 | Anbieter | Stand | Daten |
 |---|---|---|
-| Google | ✓ eingerichtet 28.11.2026 im Projekt „Sonnenuntergang“ (`gen-lang-client-0140342125`), App-Name „Ordo“, Status „Test“, Testnutzer: Konto von Markus, Drive-API aktiv | iOS/macOS-Client: `676840351597-4o7d5ldhtli2e956gfuo2p0p23mllp1j.apps.googleusercontent.com` (Redirect `com.googleusercontent.apps.676840351597-4o7d5ldhtli2e956gfuo2p0p23mllp1j:/oauth2redirect`) · Android-Client: `676840351597-b5g078u3kae93bovtlu21a72065020k9.apps.googleusercontent.com` (Paket `com.e472d4wgb2.ordo`, SHA-1 der Debug-Signatur dieses Macs, eigenes URI-Schema aktiviert) |
+| Google | ✓ eingerichtet 28.11.2026 im Projekt „Sonnenuntergang“ (`gen-lang-client-0140342125`), App-Name „Ordo“, Status **„In Produktion“ seit 02.12.2026** (Bereiche drive.file, openid, userinfo.email – alle nicht vertraulich, daher ohne Google-Prüfung; Startseite ordo.moducura.de, Datenschutz /en/privacy.html, Domain moducura.de; kein Logo, sonst Prüfpflicht), Drive-API aktiv | iOS/macOS-Client: `676840351597-4o7d5ldhtli2e956gfuo2p0p23mllp1j.apps.googleusercontent.com` (Redirect `com.googleusercontent.apps.676840351597-4o7d5ldhtli2e956gfuo2p0p23mllp1j:/oauth2redirect`) · Android-Client: `676840351597-b5g078u3kae93bovtlu21a72065020k9.apps.googleusercontent.com` (Paket `com.e472d4wgb2.ordo`, SHA-1 der Debug-Signatur dieses Macs, eigenes URI-Schema aktiviert) |
 | Microsoft | offen – Anmeldung bei Entra nötig | |
 | Dropbox | offen – Anmeldung nötig | |
 
